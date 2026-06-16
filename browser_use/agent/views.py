@@ -654,6 +654,65 @@ class AgentHistoryList(BaseModel, Generic[AgentStructuredOutput]):
 
 		return step_outputs
 
+	# Actions that mutate page state and therefore can be replayed deterministically
+	# from a stable element locator instead of re-asking the LLM each run.
+	_DETERMINISTIC_ACTIONS = ('input', 'input_text', 'click', 'click_element', 'select_dropdown', 'upload_file')
+
+	def export_deterministic_trace(self, filepath: str | Path | None = None) -> list[dict]:
+		"""Export a normalized, replay-oriented trace of what the agent actually did.
+
+		This is the capture half of the "learn once, replay deterministically" loop: an
+		external compiler (in the optexity fork) turns this trace into deterministic
+		automation nodes with Playwright locators, so subsequent runs skip LLM reasoning.
+
+		Each emitted step carries the action name + params, the DOM element that was
+		interacted with (xpath/attributes/ax_name — the raw material for a stable
+		locator), whether the action succeeded, its duration, and the step's `next_goal`
+		(reused as the LLM-fallback `prompt_instructions` downstream). The `cacheable`
+		flag marks steps that mutate state, resolved to a concrete element, and
+		succeeded — i.e. the ones worth compiling. Pure-perception/navigation steps are
+		kept (cacheable=False) so the compiler has full context but can ignore them.
+
+		Reuses the action+interacted_element zipping pattern from `model_actions()` and
+		`DOMInteractedElement.to_dict()` for serialization. Nothing here is optexity-aware.
+		"""
+		trace: list[dict] = []
+		for step_idx, h in enumerate(self.history):
+			if not h.model_output:
+				continue
+			goal = h.model_output.next_goal or h.model_output.thinking
+			duration = h.metadata.duration_seconds if h.metadata else None
+			interacted_elements = h.state.interacted_element or [None] * len(h.model_output.action)
+			results = h.result or [None] * len(h.model_output.action)
+			for action, element, result in zip(h.model_output.action, interacted_elements, results):
+				dumped = action.model_dump(exclude_none=True, mode='json')
+				if not dumped:
+					continue
+				action_name = next(iter(dumped))
+				params = dumped[action_name] if isinstance(dumped[action_name], dict) else {}
+				result_ok = bool(result is None or result.error is None)
+				cacheable = action_name in self._DETERMINISTIC_ACTIONS and element is not None and result_ok
+				trace.append(
+					{
+						'step': step_idx,
+						'action': action_name,
+						'params': params,
+						'element': element.to_dict() if element is not None else None,
+						'result_ok': result_ok,
+						'error': result.error if result is not None else None,
+						'duration_s': duration,
+						'goal': goal,
+						'cacheable': cacheable,
+					}
+				)
+
+		if filepath is not None:
+			Path(filepath).parent.mkdir(parents=True, exist_ok=True)
+			with open(filepath, 'w', encoding='utf-8') as f:
+				json.dump(trace, f, indent=2)
+
+		return trace
+
 	def action_results(self) -> list[ActionResult]:
 		"""Get all results from history"""
 		results = []
